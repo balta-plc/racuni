@@ -349,11 +349,37 @@ document.addEventListener('change', async e => {
   save(); if ($('#warinfo')) $('#warinfo').innerHTML = warInfo(r);
 });
 
+/* ---------- povuci za osvježavanje ---------- */
+async function hardRefresh() {
+  toast('Osvježavam…');
+  try { await flush(); } catch {}
+  if (!navigator.onLine) { toast('Nema interneta, osvježavanje nije moguće'); return; }
+  try { const ks = await caches.keys(); await Promise.all(ks.map(k => caches.delete(k))); } catch {}
+  try { const rs = await navigator.serviceWorker.getRegistrations(); await Promise.all(rs.map(r => r.update().catch(() => {}))); } catch {}
+  location.reload();
+}
+(function () {
+  let y0 = 0, pull = 0, on = false; const ind = document.createElement('div'); ind.id = 'ptr'; document.body.appendChild(ind);
+  const blocked = () => !$('#modal').hidden || /INPUT|TEXTAREA|SELECT/.test((document.activeElement || {}).tagName || '');
+  document.addEventListener('touchstart', e => { if (window.scrollY > 0 || blocked() || e.touches.length > 1) { on = false; return; } y0 = e.touches[0].clientY; on = true; pull = 0; }, {passive:true});
+  document.addEventListener('touchmove', e => {
+    if (!on) return; const dy = e.touches[0].clientY - y0;
+    if (dy <= 0 || window.scrollY > 0) { pull = 0; ind.style.opacity = 0; return; }
+    pull = Math.min(dy, 150); ind.style.opacity = Math.min(1, pull / 70); ind.style.marginTop = Math.min(pull * .4, 50) + 'px';
+    ind.textContent = pull >= 80 ? '↻ Pusti za osvježavanje' : '↓ Povuci za osvježavanje';
+  }, {passive:true});
+  document.addEventListener('touchend', () => { if (!on) return; on = false; const go = pull >= 80; ind.style.opacity = 0; ind.style.marginTop = '0'; pull = 0; if (go) hardRefresh(); }, {passive:true});
+})();
+
 /* ---------- start ---------- */
 (async function boot() {
   let s = null; try { s = await DB.get('kv', 'state'); } catch {}
   S = normalize(s);
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {}
   render();
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) {
+    const had = !!navigator.serviceWorker.controller;
+    if (had) navigator.serviceWorker.addEventListener('message', m => { if (m.data === 'updated') toast('Nova verzija je spremna – povuci prema dolje da osvježiš'); });
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
 })();

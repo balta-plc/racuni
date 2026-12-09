@@ -69,4 +69,5 @@ h2{font-size:22px;letter-spacing:-.02em;margin:6px 0}
 .big{font-size:34px;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
 pre{white-space:pre-wrap;font-size:12px;color:var(--soft);background:var(--card);border-radius:12px;padding:10px;max-height:240px;overflow:auto}
 details summary{cursor:pointer;color:var(--muted);font-size:13px;margin:8px 0}
+#ptr{position:fixed;top:calc(8px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:6px 14px;border-radius:16px;font-size:13px;opacity:0;z-index:70;pointer-events:none;white-space:nowrap}
 .spin{text-align:center;color:var(--muted);padding:30px}
