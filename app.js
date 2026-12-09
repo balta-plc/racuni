@@ -32,7 +32,7 @@ function normalize(s) {
 const ui = {tab:'list', id:null, q:'', cf:'all', month:null};
 
 /* ---------- pomoćne ---------- */
-function toast(t) { const el = $('#toast'); el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 2600); }
+function toast(t, ms = 2600) { const el = $('#toast'); el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, ms); }
 function modal(html, full) { const m = $('#modal'); m.className = full ? 'full' : ''; m.innerHTML = '<div class="sheet">' + html + '</div>'; m.hidden = false; }
 function closeModal() { const m = $('#modal'); m.hidden = true; m.innerHTML = ''; m.className = ''; }
 const rec = id => S.receipts.find(r => r.id === id);
@@ -149,19 +149,18 @@ const GEM = 'https://generativelanguage.googleapis.com/v1beta';
 let AI = {on:false, key:'', model:''};
 const saveAI = () => DB.set('kv', 'ai', {...AI}).catch(() => {});
 function fetchT(u, o = {}, ms = 15000) { const ac = new AbortController(), tm = setTimeout(() => ac.abort(), ms); return fetch(u, {...o, signal:ac.signal}).finally(() => clearTimeout(tm)); }
-const aiErr = s => s === 400 ? 'ključ ili zahtjev nisu ispravni' : s === 403 ? 'ključ nema pristup' : s === 429 ? 'potrošen je besplatni limit, probaj kasnije' : 'greška ' + s;
-async function aiModel(force) {
-  if (AI.model && !force) return AI.model;
+async function errMsg(r) { let m = ''; try { m = ((await r.json()).error || {}).message || ''; } catch {} return r.status + (m ? ': ' + m.replace(/\s+/g, ' ').slice(0, 140) : ''); }
+async function aiModels(force) { // spisak mogućih besplatnih modela, najbolji prvi
+  if (AI.models && AI.models.length && !force) return AI.models;
   const r = await fetchT(`${GEM}/models?pageSize=200&key=${encodeURIComponent(AI.key)}`);
-  if (!r.ok) throw new Error(aiErr(r.status));
+  if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'ključ nije prihvaćen (' + await errMsg(r) + ')' : await errMsg(r));
   const names = ((await r.json()).models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace('models/', ''));
-  let pick = names.includes('gemini-flash-latest') ? 'gemini-flash-latest' : null;
-  if (!pick) {
-    const c = names.filter(n => /^gemini-\d+(\.\d+)?-flash(-lite)?(-\d+)?$/.test(n)).map(n => ({n, v:parseFloat(n.match(/^gemini-(\d+(?:\.\d+)?)/)[1]), lite:/lite/.test(n) ? 1 : 0}));
-    c.sort((a, b) => b.v - a.v || a.lite - b.lite); pick = c[0] && c[0].n;
-  }
-  if (!pick) throw new Error('nema dostupnog Gemini Flash modela');
-  AI.model = pick; saveAI(); return pick;
+  const out = ['gemini-flash-latest', 'gemini-flash-lite-latest'].filter(n => names.includes(n));
+  const c = names.filter(n => /^gemini-\d+(\.\d+)?-flash(-lite)?(-\d+)?$/.test(n)).map(n => ({n, v:parseFloat(n.match(/^gemini-(\d+(?:\.\d+)?)/)[1]), lite:/lite/.test(n) ? 1 : 0}));
+  c.sort((a, b) => a.lite - b.lite || b.v - a.v);
+  c.forEach(x => { if (!out.includes(x.n)) out.push(x.n); });
+  if (!out.length) throw new Error('nema dostupnog Gemini Flash modela');
+  AI.models = out; saveAI(); return out;
 }
 const AI_PROMPT = `You read photos of store receipts and invoices (mostly from Slovenia, Croatia, Bosnia; Slovenian, Croatian, Bosnian or English). Extract:
 - is_receipt: false if the image is not a receipt/invoice.
@@ -177,19 +176,20 @@ const AI_SCHEMA = {type:'OBJECT', properties:{is_receipt:{type:'BOOLEAN'}, store
   items:{type:'ARRAY', items:{type:'OBJECT', properties:{name:{type:'STRING'}, qty:{type:'NUMBER', nullable:true}, price:{type:'NUMBER', nullable:true}}, required:['name']}}}, required:['is_receipt', 'category', 'items']};
 async function aiRead(dataUrl) {
   const body = schema => JSON.stringify({contents:[{parts:[{text:AI_PROMPT}, {inline_data:{mime_type:'image/jpeg', data:dataUrl.split(',')[1]}}]}], generationConfig:{temperature:0, responseMimeType:'application/json', ...(schema ? {responseSchema:AI_SCHEMA} : {})}});
-  let schema = true;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const model = await aiModel(attempt === 1);
-    const r = await fetchT(`${GEM}/models/${model}:generateContent?key=${encodeURIComponent(AI.key)}`, {method:'POST', headers:{'Content-Type':'application/json'}, body:body(schema)}, 60000);
-    if (r.status === 404) { AI.model = ''; continue; }
-    if (r.status === 400 && schema) { schema = false; continue; }
-    if (!r.ok) throw new Error(aiErr(r.status));
-    const j = await r.json(), t = ((j.candidates || [])[0] || {}).content;
-    const txt = t && (t.parts || []).map(p => p.text || '').join('');
-    if (!txt) throw new Error('prazan odgovor');
-    return JSON.parse(txt.replace(/^```json\s*|```$/g, ''));
+  let list = await aiModels(false); if (AI.model && list.includes(AI.model)) list = [AI.model, ...list.filter(x => x !== AI.model)];
+  let last = '';
+  for (const model of list.slice(0, 5)) {
+    for (const schema of [true, false]) {
+      let r; try { r = await fetchT(`${GEM}/models/${model}:generateContent?key=${encodeURIComponent(AI.key)}`, {method:'POST', headers:{'Content-Type':'application/json'}, body:body(schema)}, 60000); }
+      catch (e) { last = e.name === 'AbortError' ? 'nema odgovora (mreža ili spor model)' : String(e.message || e); break; }
+      if (r.status === 401 || r.status === 403) throw new Error('ključ nema pristup (' + await errMsg(r) + ')');
+      if (!r.ok) { last = model + ' → ' + await errMsg(r); if (r.status === 400 && schema) continue; break; }
+      let txt = ''; try { const j = await r.json(), c = (j.candidates || [])[0]; txt = ((c && c.content && c.content.parts) || []).map(p => p.text || '').join(''); if (!txt) last = model + ' → prazan odgovor' + (c && c.finishReason ? ' (' + c.finishReason + ')' : (j.promptFeedback ? ' (blokirano)' : '')); } catch (e) { last = model + ' → neispravan odgovor'; }
+      if (txt) { try { const o = JSON.parse(txt.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, '')); AI.model = model; AI.lastErr = ''; saveAI(); return o; } catch { last = model + ' → odgovor nije JSON'; } }
+      if (!schema) break;
+    }
   }
-  throw new Error('model nije dostupan');
+  AI.lastErr = last; saveAI(); throw new Error(last || 'nepoznata greška');
 }
 function fromAI(o) {
   const miss = [], store = String(o.store || '').trim().slice(0, 40); if (!store) miss.push('store');
@@ -206,7 +206,7 @@ async function readReceipt(im) {
       const p = fromAI(await aiRead(scaled(im, 1800).toDataURL('image/jpeg', .8)));
       if (p.notReceipt) toast('Ovo ne izgleda kao račun, provjeri podatke');
       return p;
-    } catch (e) { toast('AI nije uspio (' + (e.message || 'greška') + '), čitam na telefonu'); }
+    } catch (e) { toast('AI nije uspio: ' + (e.message || 'greška') + ' — čitam na telefonu', 9000); }
   }
   const score = p => 3 - p.miss.length;
   let best = parseReceipt(await ocr(prepAdaptive(im)));
@@ -362,7 +362,7 @@ async function settingsSheet() {
   <div class="info">Kad je uključeno, slika računa se šalje Googleu (Gemini), koji je čita znatno bolje od čitanja na telefonu. Na besplatnom nivou Google može koristiti poslano za poboljšanje svojih proizvoda, pa ostavi isključeno ako ne želiš da računi napuste telefon. Ključ ostaje samo na ovom telefonu.</div>
   <div class="field"><label>Besplatan ključ: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (Create API key)</label><input id="ai-key" type="password" autocomplete="off" placeholder="AIza…" value="${esc(AI.key)}"></div>
   <div class="row" style="gap:8px;margin-bottom:6px"><button class="btn s" style="margin:0" data-a="aitest">Spremi i testiraj</button><button class="chip ${AI.on ? 'on' : ''}" data-a="aitgl">AI: ${AI.on ? 'uključen' : 'isključen'}</button></div>
-  <p class="muted" id="aistat" style="font-size:12px;margin:0 0 12px">${AI.model ? 'Model: ' + esc(AI.model) : ''}</p>
+  <p class="muted" id="aistat" style="font-size:12px;margin:0 0 12px;line-height:1.4">${AI.model ? 'Model: ' + esc(AI.model) : ''}${AI.lastErr ? '<br>Zadnja greška: ' + esc(AI.lastErr) : ''}</p>
   <button class="btn s" data-a="export">⬆︎ Spremi sigurnosnu kopiju</button>
   <label class="btn s">⬇︎ Vrati iz kopije<input id="impfile" type="file" accept=".json,application/json" hidden></label>
   <p class="muted" style="font-size:13px;line-height:1.45;margin-top:10px">Računi su samo na ovom telefonu. Povremeno spremi kopiju (npr. u iCloud Drive). Kopija uključuje i slike.</p><p class="muted" id="stor" style="font-size:12px;margin-top:8px"></p>`);
@@ -396,9 +396,13 @@ document.addEventListener('click', async e => {
     case 'aitgl': if (!AI.key) { toast('Prvo upiši ključ i dodirni „Spremi i testiraj“'); break; } AI.on = !AI.on; saveAI(); settingsSheet(); break;
     case 'aitest': {
       const k = $('#ai-key').value.trim(), st = $('#aistat'); if (!k) { st.textContent = 'Upiši ključ'; break; }
-      AI.key = k; AI.model = ''; st.textContent = 'Testiram…';
-      try { const m = await aiModel(true); AI.on = true; await saveAI(); settingsSheet(); toast('AI radi ✓'); }
-      catch (e) { AI.on = false; await saveAI(); if ($('#aistat')) $('#aistat').textContent = 'Ne radi: ' + (e.name === 'AbortError' ? 'nema odgovora (mreža?)' : e.message); }
+      AI.key = k; AI.model = ''; AI.models = null; st.textContent = 'Testiram vezu i čitanje…';
+      try {
+        const c = document.createElement('canvas'); c.width = 700; c.height = 300; const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 700, 300); x.fillStyle = '#222'; x.font = '26px "Courier New", monospace';
+        ['SPAR SLOVENIJA', 'Racun 118/2/4', '14.12.2025  18:07', 'Mleko 1l           1,09 B', 'Za placilo        14,84 EUR'].forEach((l, i) => x.fillText(l, 24, 50 + i * 46));
+        const p = fromAI(await aiRead(c.toDataURL('image/jpeg', .85))); AI.on = true; await saveAI(); settingsSheet();
+        toast(`AI radi ✓ (${AI.model}); testni račun: ${p.store || '?'} ${p.total != null ? money(p.total) : ''}`, 6000);
+      } catch (e) { AI.on = false; await saveAI(); if ($('#aistat')) $('#aistat').textContent = 'Ne radi: ' + (e.message || e); }
       break; }
     case 'export': exportAll(); break;
   }
