@@ -144,74 +144,11 @@ function prepAdaptive(src) { // uvećanje + lokalni prag: radi i uz sjenke, mutn
   }
   x.putImageData(im, 0, 0); return c;
 }
-/* ---------- AI čitanje (Gemini, besplatni nivo; nije obavezno) ---------- */
-const GEM = 'https://generativelanguage.googleapis.com/v1beta';
-let AI = {on:false, key:'', model:''};
-const saveAI = () => DB.set('kv', 'ai', {...AI}).catch(() => {});
-function fetchT(u, o = {}, ms = 15000) { const ac = new AbortController(), tm = setTimeout(() => ac.abort(), ms); return fetch(u, {...o, signal:ac.signal}).finally(() => clearTimeout(tm)); }
-async function errMsg(r) { let m = ''; try { m = ((await r.json()).error || {}).message || ''; } catch {} return r.status + (m ? ': ' + m.replace(/\s+/g, ' ').slice(0, 140) : ''); }
-async function aiModels(force) { // spisak mogućih besplatnih modela, najbolji prvi
-  if (AI.models && AI.models.length && !force) return AI.models;
-  const r = await fetchT(`${GEM}/models?pageSize=200&key=${encodeURIComponent(AI.key)}`);
-  if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'ključ nije prihvaćen (' + await errMsg(r) + ')' : await errMsg(r));
-  const names = ((await r.json()).models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace('models/', ''));
-  const out = ['gemini-flash-latest', 'gemini-flash-lite-latest'].filter(n => names.includes(n));
-  const c = names.filter(n => /^gemini-\d+(\.\d+)?-flash(-lite)?(-\d+)?$/.test(n)).map(n => ({n, v:parseFloat(n.match(/^gemini-(\d+(?:\.\d+)?)/)[1]), lite:/lite/.test(n) ? 1 : 0}));
-  c.sort((a, b) => a.lite - b.lite || b.v - a.v);
-  c.forEach(x => { if (!out.includes(x.n)) out.push(x.n); });
-  if (!out.length) throw new Error('nema dostupnog Gemini Flash modela');
-  AI.models = out; saveAI(); return out;
-}
-const AI_PROMPT = `You read photos of store receipts and invoices (mostly from Slovenia, Croatia, Bosnia; Slovenian, Croatian, Bosnian or English). Extract:
-- is_receipt: false if the image is not a receipt/invoice.
-- store: the merchant's short brand name (e.g. "Spar", "MediaMarkt"), not the address.
-- date: purchase date as YYYY-MM-DD. Receipt dates are day.month.year (e.g. 14.12.2026 is 2026-12-14).
-- total: the final amount paid including VAT, as a number with a dot as decimal separator.
-- currency: ISO code (usually EUR).
-- category: one of ${JSON.stringify(CATS)}.
-- items: each line with name (cleaned, as printed), quantity (number or null) and the line total price (number or null). Skip VAT summaries and payment lines.
-- warranty_months: 24 if the receipt contains durable consumer goods (electronics, appliances, tools, bikes, watches), otherwise 0.
-Use null for anything unreadable. Never invent values.`;
-const AI_SCHEMA = {type:'OBJECT', properties:{is_receipt:{type:'BOOLEAN'}, store:{type:'STRING', nullable:true}, date:{type:'STRING', nullable:true}, total:{type:'NUMBER', nullable:true}, currency:{type:'STRING', nullable:true}, category:{type:'STRING', enum:CATS}, warranty_months:{type:'INTEGER'},
-  items:{type:'ARRAY', items:{type:'OBJECT', properties:{name:{type:'STRING'}, qty:{type:'NUMBER', nullable:true}, price:{type:'NUMBER', nullable:true}}, required:['name']}}}, required:['is_receipt', 'category', 'items']};
-async function aiRead(dataUrl) {
-  const body = schema => JSON.stringify({contents:[{parts:[{text:AI_PROMPT}, {inline_data:{mime_type:'image/jpeg', data:dataUrl.split(',')[1]}}]}], generationConfig:{temperature:0, responseMimeType:'application/json', ...(schema ? {responseSchema:AI_SCHEMA} : {})}});
-  let list = await aiModels(false); if (AI.model && list.includes(AI.model)) list = [AI.model, ...list.filter(x => x !== AI.model)];
-  let last = '';
-  for (const model of list.slice(0, 5)) {
-    for (const schema of [true, false]) {
-      let r; try { r = await fetchT(`${GEM}/models/${model}:generateContent?key=${encodeURIComponent(AI.key)}`, {method:'POST', headers:{'Content-Type':'application/json'}, body:body(schema)}, 60000); }
-      catch (e) { last = e.name === 'AbortError' ? 'nema odgovora (mreža ili spor model)' : String(e.message || e); break; }
-      if (r.status === 401 || r.status === 403) throw new Error('ključ nema pristup (' + await errMsg(r) + ')');
-      if (!r.ok) { last = model + ' → ' + await errMsg(r); if (r.status === 400 && schema) continue; break; }
-      let txt = ''; try { const j = await r.json(), c = (j.candidates || [])[0]; txt = ((c && c.content && c.content.parts) || []).map(p => p.text || '').join(''); if (!txt) last = model + ' → prazan odgovor' + (c && c.finishReason ? ' (' + c.finishReason + ')' : (j.promptFeedback ? ' (blokirano)' : '')); } catch (e) { last = model + ' → neispravan odgovor'; }
-      if (txt) { try { const o = JSON.parse(txt.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, '')); AI.model = model; AI.lastErr = ''; saveAI(); return o; } catch { last = model + ' → odgovor nije JSON'; } }
-      if (!schema) break;
-    }
-  }
-  AI.lastErr = last; saveAI(); throw new Error(last || 'nepoznata greška');
-}
-function fromAI(o) {
-  const miss = [], store = String(o.store || '').trim().slice(0, 40); if (!store) miss.push('store');
-  let date = /^\d{4}-\d{2}-\d{2}$/.test(o.date || '') && !isNaN(new Date(o.date)) && o.date <= addMonths(today(), 0).slice(0, 8) + '31' && o.date >= '2000-01-01' ? o.date : ''; if (!date) miss.push('date');
-  const total = typeof o.total === 'number' && isFinite(o.total) ? o.total : null; if (total == null) miss.push('total');
-  const items = (o.items || []).slice(0, 80).map(i => `${i.qty && i.qty !== 1 ? i.qty + '× ' : ''}${i.name || ''}${typeof i.price === 'number' ? ' — ' + num2(i.price) : ''}`.trim()).filter(Boolean).join('\n');
-  let w = +o.warranty_months || 0; w = [120, 60, 36, 24, 12, 6].find(x => w >= x) || 0;
-  return {store, cat:CATS.includes(o.category) ? o.category : 'Ostalo', date:date || today(), total, items, war:w, miss, raw:'Pročitano AI-jem:\n' + JSON.stringify(o, null, 1), engine:'AI', notReceipt:o.is_receipt === false};
-}
 async function readReceipt(im) {
-  if (AI.on && AI.key) {
-    try {
-      const el = $('#pgtxt'); if (el) el.textContent = 'AI čita račun…';
-      const p = fromAI(await aiRead(scaled(im, 1800).toDataURL('image/jpeg', .8)));
-      if (p.notReceipt) toast('Ovo ne izgleda kao račun, provjeri podatke');
-      return p;
-    } catch (e) { toast('AI nije uspio: ' + (e.message || 'greška') + ' — čitam na telefonu', 9000); }
-  }
   const score = p => 3 - p.miss.length;
   let best = parseReceipt(await ocr(prepAdaptive(im)));
   if (best.miss.length) { try { const p2 = parseReceipt(await ocr(prepOCR(im))); if (score(p2) > score(best)) best = p2; } catch {} }
-  best.engine = 'telefon'; return best;
+  return best;
 }
 async function ensureTess() {
   if (window.Tesseract) return;
@@ -321,7 +258,6 @@ function vDetail() {
   <div id="warinfo">${warInfo(r)}</div>
   <div class="field"><label>Artikli (pročitano s računa, uredi po želji)</label><textarea id="d-items" style="min-height:110px">${esc(r.items)}</textarea></div>
   <div class="field"><label>Bilješka</label><textarea id="d-note" style="min-height:70px" placeholder="npr. serijski broj, gdje je kutija…">${esc(r.note)}</textarea></div>
-  ${r.engine ? `<p class="muted" style="font-size:12px;margin-bottom:6px">Pročitano: ${r.engine === 'AI' ? 'AI (Gemini)' : 'na telefonu'}</p>` : ''}
   ${r.raw ? `<details><summary>Cijeli pročitani tekst</summary><pre>${esc(r.raw)}</pre></details>` : ''}
   <button class="btn s" data-a="reocr" data-id="${r.id}">↻ Ponovo pročitaj račun</button>
   ${warEnd(r) && daysTo(warEnd(r)) >= 0 ? `<button class="btn s" data-a="ics" data-id="${r.id}">📅 Dodaj istek garancije u Kalendar</button>` : ''}
@@ -358,11 +294,6 @@ async function exportAll() {
 async function settingsSheet() {
   modal(`<h3>Postavke</h3>
   <div class="field"><label>Jezik računa (za čitanje teksta)</label><select id="s-lang">${LANGS.map(([v, l]) => `<option value="${v}" ${v === S.prefs.lang ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
-  <div class="sec">Pametno čitanje (AI, besplatno)</div>
-  <div class="info">Kad je uključeno, slika računa se šalje Googleu (Gemini), koji je čita znatno bolje od čitanja na telefonu. Na besplatnom nivou Google može koristiti poslano za poboljšanje svojih proizvoda, pa ostavi isključeno ako ne želiš da računi napuste telefon. Ključ ostaje samo na ovom telefonu.</div>
-  <div class="field"><label>Besplatan ključ: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (Create API key)</label><input id="ai-key" type="password" autocomplete="off" placeholder="AIza…" value="${esc(AI.key)}"></div>
-  <div class="row" style="gap:8px;margin-bottom:6px"><button class="btn s" style="margin:0" data-a="aitest">Spremi i testiraj</button><button class="chip ${AI.on ? 'on' : ''}" data-a="aitgl">AI: ${AI.on ? 'uključen' : 'isključen'}</button></div>
-  <p class="muted" id="aistat" style="font-size:12px;margin:0 0 12px;line-height:1.4">${AI.model ? 'Model: ' + esc(AI.model) : ''}${AI.lastErr ? '<br>Zadnja greška: ' + esc(AI.lastErr) : ''}</p>
   <button class="btn s" data-a="export">⬆︎ Spremi sigurnosnu kopiju</button>
   <label class="btn s">⬇︎ Vrati iz kopije<input id="impfile" type="file" accept=".json,application/json" hidden></label>
   <p class="muted" style="font-size:13px;line-height:1.45;margin-top:10px">Računi su samo na ovom telefonu. Povremeno spremi kopiju (npr. u iCloud Drive). Kopija uključuje i slike.</p><p class="muted" id="stor" style="font-size:12px;margin-top:8px"></p>`);
@@ -393,17 +324,6 @@ document.addEventListener('click', async e => {
       ui.onprog = null; break; }
     case 'ics': { const r = rec(id); if (!warEnd(r)) break; await shareOrSave(new Blob([icsFor(r)], {type:'text/calendar'}), 'garancija-' + (r.store || 'racun').replace(/\W+/g, '-') + '.ics', 'text/calendar'); break; }
     case 'settings': settingsSheet(); break;
-    case 'aitgl': if (!AI.key) { toast('Prvo upiši ključ i dodirni „Spremi i testiraj“'); break; } AI.on = !AI.on; saveAI(); settingsSheet(); break;
-    case 'aitest': {
-      const k = $('#ai-key').value.trim(), st = $('#aistat'); if (!k) { st.textContent = 'Upiši ključ'; break; }
-      AI.key = k; AI.model = ''; AI.models = null; st.textContent = 'Testiram vezu i čitanje…';
-      try {
-        const c = document.createElement('canvas'); c.width = 700; c.height = 300; const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 700, 300); x.fillStyle = '#222'; x.font = '26px "Courier New", monospace';
-        ['SPAR SLOVENIJA', 'Racun 118/2/4', '14.12.2025  18:07', 'Mleko 1l           1,09 B', 'Za placilo        14,84 EUR'].forEach((l, i) => x.fillText(l, 24, 50 + i * 46));
-        const p = fromAI(await aiRead(c.toDataURL('image/jpeg', .85))); AI.on = true; await saveAI(); settingsSheet();
-        toast(`AI radi ✓ (${AI.model}); testni račun: ${p.store || '?'} ${p.total != null ? money(p.total) : ''}`, 6000);
-      } catch (e) { AI.on = false; await saveAI(); if ($('#aistat')) $('#aistat').textContent = 'Ne radi: ' + (e.message || e); }
-      break; }
     case 'export': exportAll(); break;
   }
 });
@@ -455,7 +375,7 @@ async function hardRefresh() {
 (async function boot() {
   let s = null; try { s = await DB.get('kv', 'state'); } catch {}
   S = normalize(s);
-  try { Object.assign(AI, await DB.get('kv', 'ai') || {}); } catch {}
+  DB.del('kv', 'ai').catch(() => {}); // obriši ranije spremljeni AI ključ
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {}
   render();
   if ('serviceWorker' in navigator) {
